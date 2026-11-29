@@ -1,0 +1,1663 @@
+# ಫೈಲ್ ಫೈಂಡರ್ ಆ್ಯಪ್: ಈ ಒಂದೇ ಫೈಲ್‌ನಲ್ಲಿ ಪೂರ್ತಿ ಪ್ರಾಜೆಕ್ಟ್ ಇದೆ.
+# GitHub ನಲ್ಲಿ .github/workflows/build-apk.yml ಹೆಸರಿನಲ್ಲಿ ಇಟ್ಟರೆ ತಾನಾಗಿ APK ಬಿಲ್ಡ್ ಆಗುತ್ತದೆ.
+name: Build APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          set -e
+          mkdir -p FileFinder
+          cd FileFinder
+          mkdir -p "app"
+          cat > 'app/build.gradle.kts' <<'END_OF_FILE_000'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.filefinder.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.filefinder.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("com.google.android.material:material:1.12.0")
+              implementation("androidx.recyclerview:recyclerview:1.3.2")
+              implementation("androidx.activity:activity-ktx:1.9.1")
+              implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
+              implementation("androidx.exifinterface:exifinterface:1.3.7")
+              implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+              implementation("com.google.android.gms:play-services-tasks:18.2.0")
+              implementation("com.google.mlkit:text-recognition:16.0.1")
+          }
+          END_OF_FILE_000
+          mkdir -p "app/src/main"
+          cat > 'app/src/main/AndroidManifest.xml' <<'END_OF_FILE_001'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <!-- ಇಂಟರ್ನೆಟ್ ಅನುಮತಿ ಇಲ್ಲ: ನಿಮ್ಮ ಡೇಟಾ ಫೋನ್ ಬಿಟ್ಟು ಹೊರಗೆ ಹೋಗುವುದಿಲ್ಲ -->
+              <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+              <uses-permission
+                  android:name="android.permission.READ_EXTERNAL_STORAGE"
+                  android:maxSdkVersion="32" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+              <application
+                  android:allowBackup="false"
+                  android:icon="@drawable/ic_launcher"
+                  android:label="@string/app_name"
+                  android:requestLegacyExternalStorage="true"
+                  android:theme="@style/Theme.FileFinder">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:windowSoftInputMode="adjustResize">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".IndexService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="${applicationId}.fileprovider"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          END_OF_FILE_001
+          mkdir -p "app/src/main/java/com/filefinder/app"
+          cat > 'app/src/main/java/com/filefinder/app/Db.kt' <<'END_OF_FILE_002'
+          package com.filefinder.app
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.database.DatabaseUtils
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+
+          data class Hit(
+              val path: String,
+              val name: String,
+              val folder: String,
+              val type: String,
+              val size: Long,
+              val modified: Long,
+              val snippet: String
+          )
+
+          class Db private constructor(context: Context) :
+              SQLiteOpenHelper(context, "index.db", null, 1) {
+
+              companion object {
+                  @Volatile
+                  private var instance: Db? = null
+
+                  fun get(context: Context): Db {
+                      return instance ?: synchronized(this) {
+                          instance ?: Db(context.applicationContext).also { instance = it }
+                      }
+                  }
+
+                  private fun escapeLike(s: String): String {
+                      return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                  }
+              }
+
+              override fun onConfigure(db: SQLiteDatabase) {
+                  super.onConfigure(db)
+                  // ಸ್ಕ್ಯಾನ್ ನಡೆಯುತ್ತಿರುವಾಗಲೂ ಹುಡುಕಾಟ ಕೆಲಸ ಮಾಡಲು
+                  db.enableWriteAheadLogging()
+              }
+
+              override fun onCreate(db: SQLiteDatabase) {
+                  db.execSQL(
+                      "CREATE TABLE files(" +
+                          "path TEXT PRIMARY KEY, " +
+                          "name TEXT NOT NULL, " +
+                          "folder TEXT NOT NULL, " +
+                          "type TEXT NOT NULL, " +
+                          "size INTEGER NOT NULL, " +
+                          "modified INTEGER NOT NULL, " +
+                          "text TEXT NOT NULL, " +
+                          "norm TEXT NOT NULL)"
+                  )
+                  db.execSQL("CREATE INDEX idx_files_type ON files(type)")
+              }
+
+              override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+              }
+
+              /** path -> [size, modified] */
+              fun knownFiles(): HashMap<String, LongArray> {
+                  val map = HashMap<String, LongArray>()
+                  readableDatabase.rawQuery("SELECT path, size, modified FROM files", null).use { c ->
+                      while (c.moveToNext()) {
+                          map[c.getString(0)] = longArrayOf(c.getLong(1), c.getLong(2))
+                      }
+                  }
+                  return map
+              }
+
+              fun upsert(
+                  path: String,
+                  name: String,
+                  folder: String,
+                  type: String,
+                  size: Long,
+                  modified: Long,
+                  text: String
+              ) {
+                  val cv = ContentValues()
+                  cv.put("path", path)
+                  cv.put("name", name)
+                  cv.put("folder", folder)
+                  cv.put("type", type)
+                  cv.put("size", size)
+                  cv.put("modified", modified)
+                  cv.put("text", text)
+                  cv.put("norm", Util.norm(text))
+                  writableDatabase.insertWithOnConflict("files", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
+              }
+
+              fun deleteMissing(paths: List<String>) {
+                  if (paths.isEmpty()) return
+                  val db = writableDatabase
+                  db.beginTransaction()
+                  try {
+                      for (p in paths) {
+                          db.delete("files", "path = ?", arrayOf(p))
+                      }
+                      db.setTransactionSuccessful()
+                  } finally {
+                      db.endTransaction()
+                  }
+              }
+
+              fun count(): Int {
+                  return DatabaseUtils.queryNumEntries(readableDatabase, "files").toInt()
+              }
+
+              fun textOf(path: String): String {
+                  return readableDatabase
+                      .rawQuery("SELECT text FROM files WHERE path = ?", arrayOf(path))
+                      .use { c -> if (c.moveToFirst()) (c.getString(0) ?: "") else "" }
+              }
+
+              /**
+               * ಎಲ್ಲಾ ಪದಗಳು (ಖಾಲಿ ಜಾಗದಿಂದ ಬೇರ್ಪಡಿಸಿದ) ಫೈಲ್ ಹೆಸರಿನಲ್ಲಿ ಅಥವಾ ಫೈಲ್‌ನೊಳಗಿನ
+               * ಅಕ್ಷರಗಳಲ್ಲಿ ಇರಬೇಕು. ಅಕ್ಷರಗಳ ಮಧ್ಯೆ ಇರುವ ಖಾಲಿ ಜಾಗ ಲೆಕ್ಕಿಸುವುದಿಲ್ಲ.
+               */
+              fun search(query: String, type: String?, limit: Int): List<Hit> {
+                  val tokens = query.lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }.take(6)
+                  if (tokens.isEmpty()) return emptyList()
+                  val first = tokens[0]
+
+                  val args = ArrayList<String>()
+                  val sql = StringBuilder()
+                  sql.append("SELECT path, name, folder, type, size, modified, ")
+                  sql.append("CASE WHEN instr(lower(text), ?) > 0 ")
+                  sql.append("THEN substr(text, max(instr(lower(text), ?) - 40, 1), 140) ")
+                  sql.append("ELSE substr(text, 1, 140) END ")
+                  sql.append("FROM files WHERE 1 = 1")
+                  args.add(first)
+                  args.add(first)
+
+                  if (type != null) {
+                      sql.append(" AND type = ?")
+                      args.add(type)
+                  }
+                  for (t in tokens) {
+                      val like = "%" + escapeLike(t) + "%"
+                      sql.append(" AND (name LIKE ? ESCAPE '\\' OR norm LIKE ? ESCAPE '\\')")
+                      args.add(like)
+                      args.add(like)
+                  }
+                  sql.append(" ORDER BY modified DESC LIMIT ").append(limit)
+
+                  val out = ArrayList<Hit>()
+                  readableDatabase.rawQuery(sql.toString(), args.toTypedArray()).use { c ->
+                      while (c.moveToNext()) {
+                          val snip = (c.getString(6) ?: "").replace(Regex("\\s+"), " ").trim()
+                          out.add(
+                              Hit(
+                                  path = c.getString(0),
+                                  name = c.getString(1),
+                                  folder = c.getString(2),
+                                  type = c.getString(3),
+                                  size = c.getLong(4),
+                                  modified = c.getLong(5),
+                                  snippet = snip
+                              )
+                          )
+                      }
+                  }
+                  return out
+              }
+          }
+          END_OF_FILE_002
+          mkdir -p "app/src/main/java/com/filefinder/app"
+          cat > 'app/src/main/java/com/filefinder/app/IndexService.kt' <<'END_OF_FILE_003'
+          package com.filefinder.app
+
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+          import android.os.PowerManager
+          import androidx.core.app.NotificationCompat
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.SupervisorJob
+          import kotlinx.coroutines.cancel
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+
+          /** ಸ್ಕ್ಯಾನ್ ಹಿನ್ನೆಲೆಯಲ್ಲಿ (ಸ್ಕ್ರೀನ್ ಆರಿದರೂ) ನಡೆಯಲು ಫೋರ್‌ಗ್ರೌಂಡ್ ಸರ್ವಿಸ್. */
+          class IndexService : Service() {
+
+              companion object {
+                  const val ACTION_STOP = "com.filefinder.app.STOP"
+                  private const val CHANNEL = "scan"
+                  private const val NOTIF_ID = 1
+              }
+
+              private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+              private var job: Job? = null
+              private var notifJob: Job? = null
+              private var wakeLock: PowerManager.WakeLock? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  if (intent?.action == ACTION_STOP) {
+                      val current = job
+                      if (current != null && current.isActive) current.cancel() else stopSelf()
+                      return START_NOT_STICKY
+                  }
+
+                  startInForeground()
+
+                  val existing = job
+                  if (existing != null && existing.isActive) return START_NOT_STICKY
+
+                  acquireWakeLock()
+                  IndexState.running.value = true
+
+                  val j = scope.launch {
+                      try {
+                          Indexer(applicationContext).run()
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Throwable) {
+                          IndexState.progress.value = IndexState.Progress(
+                              phase = IndexState.Phase.ERROR,
+                              message = e.message ?: "error"
+                          )
+                      }
+                  }
+                  job = j
+
+                  notifJob = scope.launch {
+                      IndexState.progress.collect { p ->
+                          updateNotification(p)
+                          delay(1500)
+                      }
+                  }
+
+                  j.invokeOnCompletion {
+                      notifJob?.cancel()
+                      IndexState.running.value = false
+                      releaseWakeLock()
+                      stopForeground(STOP_FOREGROUND_REMOVE)
+                      stopSelf()
+                  }
+                  return START_NOT_STICKY
+              }
+
+              override fun onDestroy() {
+                  releaseWakeLock()
+                  scope.cancel()
+                  super.onDestroy()
+              }
+
+              private fun acquireWakeLock() {
+                  if (wakeLock?.isHeld == true) return
+                  val pm = getSystemService(PowerManager::class.java)
+                  val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "filefinder:index")
+                  wl.acquire(6 * 60 * 60 * 1000L)
+                  wakeLock = wl
+              }
+
+              private fun releaseWakeLock() {
+                  try {
+                      val wl = wakeLock
+                      if (wl != null && wl.isHeld) wl.release()
+                  } catch (e: Exception) {
+                  }
+                  wakeLock = null
+              }
+
+              private fun startInForeground() {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      nm.createNotificationChannel(
+                          NotificationChannel(
+                              CHANNEL,
+                              getString(R.string.notif_channel),
+                              NotificationManager.IMPORTANCE_LOW
+                          )
+                      )
+                  }
+                  val n = buildNotification(getString(R.string.status_listing), 0, 0)
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                  } else {
+                      startForeground(NOTIF_ID, n)
+                  }
+              }
+
+              private fun updateNotification(p: IndexState.Progress) {
+                  val text = if (p.phase == IndexState.Phase.SCANNING) {
+                      getString(R.string.status_scanning, p.done, p.total)
+                  } else {
+                      getString(R.string.status_listing)
+                  }
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.notify(NOTIF_ID, buildNotification(text, p.done, p.total))
+              }
+
+              private fun buildNotification(text: String, done: Int, total: Int): android.app.Notification {
+                  val pi = PendingIntent.getActivity(
+                      this,
+                      0,
+                      Intent(this, MainActivity::class.java),
+                      PendingIntent.FLAG_IMMUTABLE
+                  )
+                  return NotificationCompat.Builder(this, CHANNEL)
+                      .setSmallIcon(android.R.drawable.ic_menu_search)
+                      .setContentTitle(getString(R.string.app_name))
+                      .setContentText(text)
+                      .setOngoing(true)
+                      .setOnlyAlertOnce(true)
+                      .setContentIntent(pi)
+                      .setProgress(total, done, total == 0)
+                      .build()
+              }
+          }
+          END_OF_FILE_003
+          mkdir -p "app/src/main/java/com/filefinder/app"
+          cat > 'app/src/main/java/com/filefinder/app/IndexState.kt' <<'END_OF_FILE_004'
+          package com.filefinder.app
+
+          import kotlinx.coroutines.flow.MutableStateFlow
+
+          /** ಸ್ಕ್ಯಾನ್ ಸ್ಥಿತಿ: ಸರ್ವಿಸ್ ಬರೆಯುತ್ತದೆ, ಸ್ಕ್ರೀನ್ ಓದುತ್ತದೆ. */
+          object IndexState {
+
+              enum class Phase { IDLE, LISTING, SCANNING, DONE, ERROR }
+
+              data class Progress(
+                  val phase: Phase = Phase.IDLE,
+                  val done: Int = 0,
+                  val total: Int = 0,
+                  val current: String = "",
+                  val message: String = ""
+              )
+
+              val running = MutableStateFlow(false)
+              val progress = MutableStateFlow(Progress())
+          }
+          END_OF_FILE_004
+          mkdir -p "app/src/main/java/com/filefinder/app"
+          cat > 'app/src/main/java/com/filefinder/app/Indexer.kt' <<'END_OF_FILE_005'
+          package com.filefinder.app
+
+          import android.content.Context
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Color
+          import android.graphics.pdf.PdfRenderer
+          import android.os.Environment
+          import android.os.ParcelFileDescriptor
+          import com.google.android.gms.tasks.Tasks
+          import com.google.mlkit.vision.common.InputImage
+          import com.google.mlkit.vision.text.TextRecognition
+          import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.ensureActive
+          import kotlinx.coroutines.withContext
+          import java.io.File
+          import kotlin.math.max
+          import kotlin.math.min
+
+          /**
+           * ಫೋನ್‌ನ ಎಲ್ಲಾ ಫೋಟೋ ಮತ್ತು PDF ಫೈಲ್‌ಗಳನ್ನು ಹುಡುಕಿ, ಒಳಗಿನ ಅಕ್ಷರಗಳನ್ನು (OCR) ಓದಿ
+           * ಡೇಟಾಬೇಸ್‌ಗೆ ಉಳಿಸುತ್ತದೆ. ಬದಲಾಗದ ಫೈಲ್‌ಗಳನ್ನು ಮತ್ತೆ ಓದುವುದಿಲ್ಲ.
+           */
+          class Indexer(context: Context) {
+
+              private val ctx = context.applicationContext
+              private val db = Db.get(ctx)
+              private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+
+              private class Candidate(
+                  val file: File,
+                  val type: String,
+                  val size: Long,
+                  val modified: Long
+              )
+
+              companion object {
+                  private val IMAGE_EXT = setOf("jpg", "jpeg", "png", "webp", "bmp", "heic", "heif")
+                  private const val MIN_IMAGE_BYTES = 20_000L
+                  private const val MAX_SIDE = 2600
+                  private const val MAX_PDF_PAGES = 20
+                  private const val MAX_TEXT = 100_000
+              }
+
+              suspend fun run() {
+                  withContext(Dispatchers.IO) {
+                      try {
+                          doRun(this)
+                      } finally {
+                          recognizer.close()
+                      }
+                  }
+              }
+
+              private fun doRun(scope: CoroutineScope) {
+                  val root = Environment.getExternalStorageDirectory()
+                  if (root.listFiles() == null) {
+                      IndexState.progress.value = IndexState.Progress(
+                          phase = IndexState.Phase.ERROR,
+                          message = ctx.getString(R.string.err_no_access)
+                      )
+                      return
+                  }
+
+                  IndexState.progress.value = IndexState.Progress(phase = IndexState.Phase.LISTING)
+                  val all = ArrayList<Candidate>()
+                  walk(scope, root, all)
+
+                  val known = db.knownFiles()
+                  val present = HashSet<String>(all.size * 2 + 16)
+                  val todo = ArrayList<Candidate>()
+                  for (c in all) {
+                      val p = c.file.absolutePath
+                      present.add(p)
+                      val k = known[p]
+                      if (k == null || k[0] != c.size || k[1] != c.modified) todo.add(c)
+                  }
+                  // ಅಳಿಸಿದ ಫೈಲ್‌ಗಳನ್ನು ಡೇಟಾಬೇಸ್‌ನಿಂದ ತೆಗೆಯಿರಿ (ಪಟ್ಟಿ ಖಾಲಿ ಇಲ್ಲದಿದ್ದರೆ ಮಾತ್ರ)
+                  if (all.isNotEmpty()) {
+                      db.deleteMissing(known.keys.filter { it !in present })
+                  }
+
+                  // ಹೊಸ ಫೈಲ್‌ಗಳು ಮೊದಲು
+                  todo.sortByDescending { it.modified }
+                  val total = todo.size
+
+                  for ((i, c) in todo.withIndex()) {
+                      scope.ensureActive()
+                      IndexState.progress.value = IndexState.Progress(
+                          phase = IndexState.Phase.SCANNING,
+                          done = i,
+                          total = total,
+                          current = c.file.name
+                      )
+                      val text: String = try {
+                          if (c.type == "pdf") ocrPdf(c.file) else ocrImage(c.file)
+                      } catch (e: CancellationException) {
+                          throw e
+                      } catch (e: Throwable) {
+                          ""
+                      }
+                      db.upsert(
+                          path = c.file.absolutePath,
+                          name = c.file.name,
+                          folder = c.file.parent ?: "",
+                          type = c.type,
+                          size = c.size,
+                          modified = c.modified,
+                          text = if (text.length > MAX_TEXT) text.substring(0, MAX_TEXT) else text
+                      )
+                  }
+
+                  IndexState.progress.value = IndexState.Progress(
+                      phase = IndexState.Phase.DONE,
+                      done = total,
+                      total = total
+                  )
+              }
+
+              private fun walk(scope: CoroutineScope, root: File, out: MutableList<Candidate>) {
+                  val rootPath = root.absolutePath
+                  val skipData = "$rootPath/Android/data"
+                  val skipObb = "$rootPath/Android/obb"
+                  val stack = ArrayList<File>()
+                  stack.add(root)
+                  while (stack.isNotEmpty()) {
+                      scope.ensureActive()
+                      val dir = stack.removeAt(stack.size - 1)
+                      val children = dir.listFiles() ?: continue
+                      for (f in children) {
+                          val n = f.name
+                          if (f.isDirectory) {
+                              if (n.startsWith(".")) continue
+                              val p = f.absolutePath
+                              if (p == skipData || p == skipObb) continue
+                              stack.add(f)
+                          } else {
+                              val ext = n.substringAfterLast('.', "").lowercase()
+                              val type = when {
+                                  ext in IMAGE_EXT -> "image"
+                                  ext == "pdf" -> "pdf"
+                                  else -> null
+                              } ?: continue
+                              val size = f.length()
+                              if (type == "image" && size < MIN_IMAGE_BYTES) continue
+                              out.add(Candidate(f, type, size, f.lastModified()))
+                          }
+                      }
+                  }
+              }
+
+              private fun ocrImage(f: File): String {
+                  val bounds = BitmapFactory.Options()
+                  bounds.inJustDecodeBounds = true
+                  BitmapFactory.decodeFile(f.absolutePath, bounds)
+                  if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return ""
+
+                  var sample = 1
+                  val longest = max(bounds.outWidth, bounds.outHeight)
+                  while (longest / sample > MAX_SIDE) sample *= 2
+
+                  val opts = BitmapFactory.Options()
+                  opts.inSampleSize = sample
+                  val bmp = BitmapFactory.decodeFile(f.absolutePath, opts) ?: return ""
+                  try {
+                      return recognize(bmp, Util.exifRotation(f.absolutePath))
+                  } finally {
+                      bmp.recycle()
+                  }
+              }
+
+              private fun ocrPdf(f: File): String {
+                  val sb = StringBuilder()
+                  ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                      PdfRenderer(pfd).use { renderer ->
+                          val pages = min(renderer.pageCount, MAX_PDF_PAGES)
+                          for (i in 0 until pages) {
+                              renderer.openPage(i).use { page ->
+                                  val pw = max(page.width, 1)
+                                  val ph = max(page.height, 1)
+                                  val scale = min(1600f / pw, 3200f / ph)
+                                  val w = max((pw * scale).toInt(), 1)
+                                  val h = max((ph * scale).toInt(), 1)
+                                  val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                  try {
+                                      bmp.eraseColor(Color.WHITE)
+                                      page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                      sb.append(recognize(bmp, 0)).append('\n')
+                                  } finally {
+                                      bmp.recycle()
+                                  }
+                              }
+                              if (sb.length > MAX_TEXT) break
+                          }
+                      }
+                  }
+                  return sb.toString()
+              }
+
+              private fun recognize(bmp: Bitmap, rotation: Int): String {
+                  val result = Tasks.await(recognizer.process(InputImage.fromBitmap(bmp, rotation)))
+                  return result.text
+              }
+          }
+          END_OF_FILE_005
+          mkdir -p "app/src/main/java/com/filefinder/app"
+          cat > 'app/src/main/java/com/filefinder/app/MainActivity.kt' <<'END_OF_FILE_006'
+          package com.filefinder.app
+
+          import android.Manifest
+          import android.content.ActivityNotFoundException
+          import android.content.ClipData
+          import android.content.ClipboardManager
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Environment
+          import android.provider.DocumentsContract
+          import android.provider.Settings
+          import android.text.Editable
+          import android.text.TextWatcher
+          import android.view.View
+          import android.view.inputmethod.InputMethodManager
+          import android.webkit.MimeTypeMap
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.ProgressBar
+          import android.widget.RadioGroup
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import androidx.core.content.FileProvider
+          import androidx.lifecycle.Lifecycle
+          import androidx.lifecycle.lifecycleScope
+          import androidx.lifecycle.repeatOnLifecycle
+          import androidx.recyclerview.widget.LinearLayoutManager
+          import androidx.recyclerview.widget.RecyclerView
+          import kotlinx.coroutines.CancellationException
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.Job
+          import kotlinx.coroutines.delay
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import java.io.File
+          import kotlin.math.max
+
+          class MainActivity : AppCompatActivity() {
+
+              private lateinit var db: Db
+              private lateinit var statusText: TextView
+              private lateinit var currentFileText: TextView
+              private lateinit var resultInfo: TextView
+              private lateinit var progressBar: ProgressBar
+              private lateinit var grantButton: Button
+              private lateinit var scanButton: Button
+              private lateinit var stopButton: Button
+              private lateinit var searchInput: EditText
+              private lateinit var filterGroup: RadioGroup
+              private lateinit var recycler: RecyclerView
+              private lateinit var adapter: ResultAdapter
+
+              private var searchJob: Job? = null
+              private var autoStarted = false
+              private var lastCount = 0
+
+              private val notifPermission =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+                      launchScanService()
+                  }
+
+              private val storagePermissionLegacy =
+                  registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+                      render()
+                      refreshCount()
+                  }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  db = Db.get(this)
+
+                  statusText = findViewById(R.id.statusText)
+                  currentFileText = findViewById(R.id.currentFileText)
+                  resultInfo = findViewById(R.id.resultInfo)
+                  progressBar = findViewById(R.id.progressBar)
+                  grantButton = findViewById(R.id.grantButton)
+                  scanButton = findViewById(R.id.scanButton)
+                  stopButton = findViewById(R.id.stopButton)
+                  searchInput = findViewById(R.id.searchInput)
+                  filterGroup = findViewById(R.id.filterGroup)
+                  recycler = findViewById(R.id.recycler)
+
+                  adapter = ResultAdapter(
+                      lifecycleScope,
+                      { hit -> openFile(hit) },
+                      { hit -> openFolder(hit) },
+                      { hit -> showDetail(hit) }
+                  )
+                  recycler.layoutManager = LinearLayoutManager(this)
+                  recycler.adapter = adapter
+
+                  grantButton.setOnClickListener { requestStoragePermission() }
+                  scanButton.setOnClickListener { startScan() }
+                  stopButton.setOnClickListener {
+                      startService(Intent(this, IndexService::class.java).setAction(IndexService.ACTION_STOP))
+                  }
+
+                  searchInput.addTextChangedListener(object : TextWatcher {
+                      override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                      override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                      override fun afterTextChanged(s: Editable?) {
+                          scheduleSearch(300)
+                      }
+                  })
+                  searchInput.setOnEditorActionListener { _, _, _ ->
+                      scheduleSearch(0)
+                      val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+                      imm.hideSoftInputFromWindow(searchInput.windowToken, 0)
+                      true
+                  }
+                  filterGroup.setOnCheckedChangeListener { _, _ -> scheduleSearch(0) }
+
+                  lifecycleScope.launch {
+                      repeatOnLifecycle(Lifecycle.State.STARTED) {
+                          launch {
+                              IndexState.progress.collect { p ->
+                                  render()
+                                  if (p.phase == IndexState.Phase.DONE) {
+                                      refreshCount()
+                                      scheduleSearch(0)
+                                  }
+                              }
+                          }
+                          launch {
+                              IndexState.running.collect {
+                                  render()
+                              }
+                          }
+                      }
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  render()
+                  refreshCount()
+              }
+
+              // ---------------------------------------------------------------- ಸ್ಥಿತಿ ತೋರಿಸುವುದು
+
+              private fun render() {
+                  val perm = hasStoragePermission()
+                  val running = IndexState.running.value
+                  val p = IndexState.progress.value
+
+                  grantButton.visibility = if (perm) View.GONE else View.VISIBLE
+                  scanButton.visibility = if (perm && !running) View.VISIBLE else View.GONE
+                  stopButton.visibility = if (running) View.VISIBLE else View.GONE
+                  progressBar.visibility = View.GONE
+                  currentFileText.visibility = View.GONE
+
+                  if (!perm) {
+                      statusText.setText(R.string.status_need_permission)
+                      return
+                  }
+
+                  if (running) {
+                      if (p.phase == IndexState.Phase.SCANNING) {
+                          statusText.text = getString(R.string.status_scanning, p.done, p.total)
+                          progressBar.visibility = View.VISIBLE
+                          progressBar.isIndeterminate = false
+                          progressBar.max = max(p.total, 1)
+                          progressBar.progress = p.done
+                          currentFileText.visibility = View.VISIBLE
+                          currentFileText.text = p.current
+                      } else {
+                          statusText.setText(R.string.status_listing)
+                          progressBar.visibility = View.VISIBLE
+                          progressBar.isIndeterminate = true
+                      }
+                      return
+                  }
+
+                  statusText.text = when {
+                      p.phase == IndexState.Phase.ERROR && p.message.isNotEmpty() -> p.message
+                      lastCount == 0 -> getString(R.string.status_first_time)
+                      else -> getString(R.string.status_indexed, lastCount)
+                  }
+              }
+
+              private fun refreshCount() {
+                  lifecycleScope.launch {
+                      val n = withContext(Dispatchers.IO) { db.count() }
+                      lastCount = n
+                      render()
+                      if (!autoStarted && n == 0 && hasStoragePermission() && !IndexState.running.value) {
+                          autoStarted = true
+                          startScan()
+                      }
+                  }
+              }
+
+              // ---------------------------------------------------------------- ಅನುಮತಿ ಮತ್ತು ಸ್ಕ್ಯಾನ್
+
+              private fun hasStoragePermission(): Boolean {
+                  return if (Build.VERSION.SDK_INT >= 30) {
+                      Environment.isExternalStorageManager()
+                  } else {
+                      ContextCompat.checkSelfPermission(
+                          this,
+                          Manifest.permission.READ_EXTERNAL_STORAGE
+                      ) == PackageManager.PERMISSION_GRANTED
+                  }
+              }
+
+              private fun requestStoragePermission() {
+                  if (Build.VERSION.SDK_INT >= 30) {
+                      try {
+                          startActivity(
+                              Intent(
+                                  Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                  Uri.parse("package:$packageName")
+                              )
+                          )
+                      } catch (e: Exception) {
+                          try {
+                              startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                          } catch (e2: Exception) {
+                              Toast.makeText(this, R.string.err_no_access, Toast.LENGTH_LONG).show()
+                          }
+                      }
+                  } else {
+                      storagePermissionLegacy.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                  }
+              }
+
+              private fun startScan() {
+                  if (!hasStoragePermission()) {
+                      requestStoragePermission()
+                      return
+                  }
+                  if (Build.VERSION.SDK_INT >= 33 &&
+                      ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                      != PackageManager.PERMISSION_GRANTED
+                  ) {
+                      notifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                  } else {
+                      launchScanService()
+                  }
+              }
+
+              private fun launchScanService() {
+                  try {
+                      ContextCompat.startForegroundService(this, Intent(this, IndexService::class.java))
+                  } catch (e: Exception) {
+                      Toast.makeText(this, R.string.start_failed, Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              // ---------------------------------------------------------------- ಹುಡುಕಾಟ
+
+              private fun scheduleSearch(delayMs: Long) {
+                  searchJob?.cancel()
+                  searchJob = lifecycleScope.launch {
+                      if (delayMs > 0) delay(delayMs)
+                      runSearch()
+                  }
+              }
+
+              private suspend fun runSearch() {
+                  val q = searchInput.text.toString().trim()
+                  if (q.isEmpty()) {
+                      adapter.submit(emptyList())
+                      resultInfo.setText(R.string.type_to_search)
+                      return
+                  }
+                  val type: String? = when (filterGroup.checkedRadioButtonId) {
+                      R.id.filterImage -> "image"
+                      R.id.filterPdf -> "pdf"
+                      else -> null
+                  }
+                  val hits: List<Hit> = try {
+                      withContext(Dispatchers.IO) { db.search(q, type, 200) }
+                  } catch (e: CancellationException) {
+                      throw e
+                  } catch (e: Exception) {
+                      emptyList()
+                  }
+                  adapter.submit(hits)
+                  resultInfo.text = if (hits.isEmpty()) {
+                      getString(R.string.no_results)
+                  } else {
+                      getString(R.string.result_count, hits.size)
+                  }
+              }
+
+              // ---------------------------------------------------------------- ಫೈಲ್ ತೆರೆಯುವುದು
+
+              private fun openFile(hit: Hit) {
+                  val f = File(hit.path)
+                  if (!f.exists()) {
+                      Toast.makeText(this, R.string.file_missing, Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  try {
+                      val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", f)
+                      val mime = if (hit.type == "pdf") {
+                          "application/pdf"
+                      } else {
+                          MimeTypeMap.getSingleton().getMimeTypeFromExtension(f.extension.lowercase())
+                              ?: "image/*"
+                      }
+                      val i = Intent(Intent.ACTION_VIEW)
+                      i.setDataAndType(uri, mime)
+                      i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      startActivity(i)
+                  } catch (e: ActivityNotFoundException) {
+                      Toast.makeText(this, R.string.no_viewer, Toast.LENGTH_LONG).show()
+                  } catch (e: Exception) {
+                      Toast.makeText(this, R.string.no_viewer, Toast.LENGTH_LONG).show()
+                  }
+              }
+
+              private fun openFolder(hit: Hit) {
+                  val prefix = Environment.getExternalStorageDirectory().absolutePath
+                  var opened = false
+                  if (hit.folder.startsWith(prefix)) {
+                      val rel = hit.folder.removePrefix(prefix).trimStart('/')
+                      val docId = "primary:$rel"
+                      try {
+                          val uri = DocumentsContract.buildDocumentUri(
+                              "com.android.externalstorage.documents",
+                              docId
+                          )
+                          val i = Intent(Intent.ACTION_VIEW)
+                          i.setDataAndType(uri, DocumentsContract.Document.MIME_TYPE_DIR)
+                          startActivity(i)
+                          opened = true
+                      } catch (e: Exception) {
+                          opened = false
+                      }
+                  }
+                  if (!opened) {
+                      val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                      cm.setPrimaryClip(ClipData.newPlainText("folder", hit.folder))
+                      Toast.makeText(
+                          this,
+                          getString(R.string.folder_copied, hit.folder),
+                          Toast.LENGTH_LONG
+                      ).show()
+                  }
+              }
+
+              private fun showDetail(hit: Hit) {
+                  lifecycleScope.launch {
+                      val body = withContext(Dispatchers.IO) { db.textOf(hit.path) }
+                      val pad = (16 * resources.displayMetrics.density).toInt()
+                      val tv = TextView(this@MainActivity)
+                      tv.setTextIsSelectable(true)
+                      tv.setPadding(pad, pad, pad, pad)
+                      tv.textSize = 14f
+                      val shown = if (body.isBlank()) getString(R.string.no_text) else body
+                      tv.text = getString(R.string.detail_path, hit.path) + "\n\n" +
+                          getString(R.string.detail_text) + "\n" + shown
+                      val sv = ScrollView(this@MainActivity)
+                      sv.addView(tv)
+                      AlertDialog.Builder(this@MainActivity)
+                          .setTitle(hit.name)
+                          .setView(sv)
+                          .setPositiveButton(R.string.btn_open) { _, _ -> openFile(hit) }
+                          .setNegativeButton(R.string.close, null)
+                          .show()
+                  }
+              }
+          }
+          END_OF_FILE_006
+          mkdir -p "app/src/main/java/com/filefinder/app"
+          cat > 'app/src/main/java/com/filefinder/app/ResultAdapter.kt' <<'END_OF_FILE_007'
+          package com.filefinder.app
+
+          import android.graphics.Bitmap
+          import android.graphics.BitmapFactory
+          import android.graphics.Matrix
+          import android.text.format.DateFormat
+          import android.text.format.Formatter
+          import android.util.LruCache
+          import android.view.LayoutInflater
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.ImageView
+          import android.widget.TextView
+          import androidx.recyclerview.widget.RecyclerView
+          import kotlinx.coroutines.CoroutineScope
+          import kotlinx.coroutines.asCoroutineDispatcher
+          import kotlinx.coroutines.launch
+          import kotlinx.coroutines.withContext
+          import java.util.concurrent.Executors
+          import kotlin.math.max
+
+          class ResultAdapter(
+              private val scope: CoroutineScope,
+              private val onOpen: (Hit) -> Unit,
+              private val onFolder: (Hit) -> Unit,
+              private val onDetail: (Hit) -> Unit
+          ) : RecyclerView.Adapter<ResultAdapter.VH>() {
+
+              class VH(v: View) : RecyclerView.ViewHolder(v) {
+                  val thumb: ImageView = v.findViewById(R.id.thumb)
+                  val name: TextView = v.findViewById(R.id.nameText)
+                  val snippet: TextView = v.findViewById(R.id.snippetText)
+                  val path: TextView = v.findViewById(R.id.pathText)
+                  val meta: TextView = v.findViewById(R.id.metaText)
+                  val btnOpen: Button = v.findViewById(R.id.btnOpen)
+                  val btnFolder: Button = v.findViewById(R.id.btnFolder)
+                  val btnDetail: Button = v.findViewById(R.id.btnDetail)
+              }
+
+              private var items: List<Hit> = emptyList()
+              private val cache = LruCache<String, Bitmap>(80)
+              private val thumbDispatcher = Executors.newFixedThreadPool(3).asCoroutineDispatcher()
+
+              fun submit(list: List<Hit>) {
+                  items = list
+                  notifyDataSetChanged()
+              }
+
+              override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VH {
+                  val v = LayoutInflater.from(parent.context).inflate(R.layout.item_result, parent, false)
+                  return VH(v)
+              }
+
+              override fun getItemCount(): Int = items.size
+
+              override fun onBindViewHolder(h: VH, position: Int) {
+                  val hit = items[position]
+                  val ctx = h.itemView.context
+
+                  h.name.text = hit.name
+                  h.snippet.text = hit.snippet
+                  h.snippet.visibility = if (hit.snippet.isEmpty()) View.GONE else View.VISIBLE
+                  h.path.text = hit.folder
+                  val kind = if (hit.type == "pdf") "PDF" else ctx.getString(R.string.filter_image)
+                  h.meta.text = kind + " · " +
+                      Formatter.formatShortFileSize(ctx, hit.size) + " · " +
+                      DateFormat.format("dd MMM yyyy", hit.modified)
+
+                  h.itemView.setOnClickListener { onOpen(hit) }
+                  h.btnOpen.setOnClickListener { onOpen(hit) }
+                  h.btnFolder.setOnClickListener { onFolder(hit) }
+                  h.btnDetail.setOnClickListener { onDetail(hit) }
+
+                  h.thumb.tag = hit.path
+                  if (hit.type == "pdf") {
+                      h.thumb.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                      h.thumb.setImageResource(R.drawable.ic_pdf)
+                      return
+                  }
+
+                  val cached = cache.get(hit.path)
+                  if (cached != null) {
+                      h.thumb.scaleType = ImageView.ScaleType.CENTER_CROP
+                      h.thumb.setImageBitmap(cached)
+                      return
+                  }
+
+                  h.thumb.scaleType = ImageView.ScaleType.CENTER_INSIDE
+                  h.thumb.setImageResource(R.drawable.ic_photo)
+                  scope.launch {
+                      val bmp = withContext(thumbDispatcher) { safeLoadThumb(hit.path) }
+                      if (bmp != null) {
+                          cache.put(hit.path, bmp)
+                          if (h.thumb.tag == hit.path) {
+                              h.thumb.scaleType = ImageView.ScaleType.CENTER_CROP
+                              h.thumb.setImageBitmap(bmp)
+                          }
+                      }
+                  }
+              }
+
+              private fun safeLoadThumb(path: String): Bitmap? {
+                  return try {
+                      loadThumb(path)
+                  } catch (e: Throwable) {
+                      null
+                  }
+              }
+
+              private fun loadThumb(path: String): Bitmap? {
+                  val b = BitmapFactory.Options()
+                  b.inJustDecodeBounds = true
+                  BitmapFactory.decodeFile(path, b)
+                  if (b.outWidth <= 0 || b.outHeight <= 0) return null
+
+                  var s = 1
+                  while (max(b.outWidth, b.outHeight) / s > 320) s *= 2
+                  val o = BitmapFactory.Options()
+                  o.inSampleSize = s
+                  val bmp = BitmapFactory.decodeFile(path, o) ?: return null
+
+                  val rot = Util.exifRotation(path)
+                  if (rot == 0) return bmp
+                  val m = Matrix()
+                  m.postRotate(rot.toFloat())
+                  val r = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+                  if (r !== bmp) bmp.recycle()
+                  return r
+              }
+          }
+          END_OF_FILE_007
+          mkdir -p "app/src/main/java/com/filefinder/app"
+          cat > 'app/src/main/java/com/filefinder/app/Util.kt' <<'END_OF_FILE_008'
+          package com.filefinder.app
+
+          import androidx.exifinterface.media.ExifInterface
+
+          object Util {
+
+              /** ಹುಡುಕಾಟಕ್ಕಾಗಿ: ಚಿಕ್ಕ ಅಕ್ಷರ, ಖಾಲಿ ಜಾಗಗಳು ಇಲ್ಲ. ಉದಾ: "1234 5678" -> "12345678" */
+              fun norm(s: String): String {
+                  val sb = StringBuilder(s.length)
+                  for (ch in s.lowercase()) {
+                      if (!ch.isWhitespace()) sb.append(ch)
+                  }
+                  return sb.toString()
+              }
+
+              /** ಫೋಟೋದ EXIF ತಿರುಗುವಿಕೆ (ಡಿಗ್ರಿ) */
+              fun exifRotation(path: String): Int {
+                  return try {
+                      val o = ExifInterface(path).getAttributeInt(
+                          ExifInterface.TAG_ORIENTATION,
+                          ExifInterface.ORIENTATION_NORMAL
+                      )
+                      when (o) {
+                          ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                          ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                          ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                          else -> 0
+                      }
+                  } catch (e: Exception) {
+                      0
+                  }
+              }
+          }
+          END_OF_FILE_008
+          mkdir -p "app/src/main/res/drawable"
+          cat > 'app/src/main/res/drawable/ic_launcher.xml' <<'END_OF_FILE_009'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="96dp"
+              android:height="96dp"
+              android:viewportWidth="96"
+              android:viewportHeight="96">
+              <path
+                  android:fillColor="#1565C0"
+                  android:pathData="M0,0h96v96h-96z" />
+              <path
+                  android:fillColor="#00000000"
+                  android:pathData="M58,40 A18,18 0 1,1 22,40 A18,18 0 1,1 58,40 Z"
+                  android:strokeColor="#FFFFFF"
+                  android:strokeWidth="7" />
+              <path
+                  android:fillColor="#00000000"
+                  android:pathData="M53,53 L73,73"
+                  android:strokeColor="#FFFFFF"
+                  android:strokeLineCap="round"
+                  android:strokeWidth="9" />
+          </vector>
+          END_OF_FILE_009
+          mkdir -p "app/src/main/res/drawable"
+          cat > 'app/src/main/res/drawable/ic_pdf.xml' <<'END_OF_FILE_010'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp"
+              android:height="48dp"
+              android:viewportWidth="48"
+              android:viewportHeight="48">
+              <path
+                  android:fillColor="#D32F2F"
+                  android:pathData="M10,4h20l10,10v30a2,2 0 0,1 -2,2h-28a2,2 0 0,1 -2,-2v-38a2,2 0 0,1 2,-2z" />
+              <path
+                  android:fillColor="#FFCDD2"
+                  android:pathData="M30,4l10,10h-8a2,2 0 0,1 -2,-2z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M14,28h20v3h-20z M14,34h20v3h-20z M14,22h12v3h-12z" />
+          </vector>
+          END_OF_FILE_010
+          mkdir -p "app/src/main/res/drawable"
+          cat > 'app/src/main/res/drawable/ic_photo.xml' <<'END_OF_FILE_011'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="48dp"
+              android:height="48dp"
+              android:viewportWidth="48"
+              android:viewportHeight="48">
+              <path
+                  android:fillColor="#90A4AE"
+                  android:pathData="M6,8h36a2,2 0 0,1 2,2v28a2,2 0 0,1 -2,2h-36a2,2 0 0,1 -2,-2v-28a2,2 0 0,1 2,-2z" />
+              <path
+                  android:fillColor="#ECEFF1"
+                  android:pathData="M8,36l10,-12l7,8l5,-6l10,10z" />
+              <path
+                  android:fillColor="#FFFFFF"
+                  android:pathData="M16,18m-3,0a3,3 0 1,0 6,0a3,3 0 1,0 -6,0" />
+          </vector>
+          END_OF_FILE_011
+          mkdir -p "app/src/main/res/layout"
+          cat > 'app/src/main/res/layout/activity_main.xml' <<'END_OF_FILE_012'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:background="#FAFAFA"
+              android:orientation="vertical"
+              android:padding="12dp">
+
+              <TextView
+                  android:id="@+id/titleText"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="@string/app_name"
+                  android:textColor="#1565C0"
+                  android:textSize="22sp"
+                  android:textStyle="bold" />
+
+              <TextView
+                  android:id="@+id/statusText"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="6dp"
+                  android:textColor="#424242"
+                  android:textSize="14sp" />
+
+              <ProgressBar
+                  android:id="@+id/progressBar"
+                  style="?android:attr/progressBarStyleHorizontal"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="6dp"
+                  android:visibility="gone" />
+
+              <TextView
+                  android:id="@+id/currentFileText"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:ellipsize="middle"
+                  android:maxLines="1"
+                  android:textColor="#757575"
+                  android:textSize="11sp"
+                  android:visibility="gone" />
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal">
+
+                  <Button
+                      android:id="@+id/grantButton"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:text="@string/btn_grant" />
+
+                  <Button
+                      android:id="@+id/scanButton"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:text="@string/btn_scan" />
+
+                  <Button
+                      android:id="@+id/stopButton"
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_weight="1"
+                      android:text="@string/btn_stop"
+                      android:visibility="gone" />
+              </LinearLayout>
+
+              <EditText
+                  android:id="@+id/searchInput"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:layout_marginTop="8dp"
+                  android:hint="@string/search_hint"
+                  android:imeOptions="actionSearch"
+                  android:importantForAutofill="no"
+                  android:inputType="text"
+                  android:maxLines="1"
+                  android:minHeight="48dp" />
+
+              <RadioGroup
+                  android:id="@+id/filterGroup"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal">
+
+                  <RadioButton
+                      android:id="@+id/filterAll"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:checked="true"
+                      android:text="@string/filter_all" />
+
+                  <RadioButton
+                      android:id="@+id/filterImage"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="12dp"
+                      android:text="@string/filter_image" />
+
+                  <RadioButton
+                      android:id="@+id/filterPdf"
+                      android:layout_width="wrap_content"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="12dp"
+                      android:text="@string/filter_pdf" />
+              </RadioGroup>
+
+              <TextView
+                  android:id="@+id/resultInfo"
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:text="@string/type_to_search"
+                  android:textColor="#757575"
+                  android:textSize="12sp" />
+
+              <androidx.recyclerview.widget.RecyclerView
+                  android:id="@+id/recycler"
+                  android:layout_width="match_parent"
+                  android:layout_height="0dp"
+                  android:layout_marginTop="6dp"
+                  android:layout_weight="1"
+                  android:clipToPadding="false" />
+          </LinearLayout>
+          END_OF_FILE_012
+          mkdir -p "app/src/main/res/layout"
+          cat > 'app/src/main/res/layout/item_result.xml' <<'END_OF_FILE_013'
+          <?xml version="1.0" encoding="utf-8"?>
+          <com.google.android.material.card.MaterialCardView xmlns:android="http://schemas.android.com/apk/res/android"
+              xmlns:app="http://schemas.android.com/apk/res-auto"
+              android:layout_width="match_parent"
+              android:layout_height="wrap_content"
+              android:layout_marginBottom="8dp"
+              android:clickable="true"
+              android:focusable="true"
+              app:cardBackgroundColor="#FFFFFF"
+              app:cardCornerRadius="12dp"
+              app:cardElevation="2dp">
+
+              <LinearLayout
+                  android:layout_width="match_parent"
+                  android:layout_height="wrap_content"
+                  android:orientation="horizontal"
+                  android:padding="10dp">
+
+                  <ImageView
+                      android:id="@+id/thumb"
+                      android:layout_width="72dp"
+                      android:layout_height="72dp"
+                      android:contentDescription="@null"
+                      android:scaleType="centerInside" />
+
+                  <LinearLayout
+                      android:layout_width="0dp"
+                      android:layout_height="wrap_content"
+                      android:layout_marginStart="10dp"
+                      android:layout_weight="1"
+                      android:orientation="vertical">
+
+                      <TextView
+                          android:id="@+id/nameText"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:ellipsize="end"
+                          android:maxLines="2"
+                          android:textColor="#212121"
+                          android:textSize="15sp"
+                          android:textStyle="bold" />
+
+                      <TextView
+                          android:id="@+id/snippetText"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="2dp"
+                          android:ellipsize="end"
+                          android:maxLines="3"
+                          android:textColor="#1565C0"
+                          android:textSize="13sp" />
+
+                      <TextView
+                          android:id="@+id/pathText"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:layout_marginTop="2dp"
+                          android:ellipsize="middle"
+                          android:maxLines="2"
+                          android:textColor="#757575"
+                          android:textSize="11sp" />
+
+                      <TextView
+                          android:id="@+id/metaText"
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:textColor="#9E9E9E"
+                          android:textSize="11sp" />
+
+                      <LinearLayout
+                          android:layout_width="match_parent"
+                          android:layout_height="wrap_content"
+                          android:orientation="horizontal">
+
+                          <Button
+                              android:id="@+id/btnOpen"
+                              style="?attr/borderlessButtonStyle"
+                              android:layout_width="wrap_content"
+                              android:layout_height="40dp"
+                              android:minWidth="0dp"
+                              android:minHeight="0dp"
+                              android:text="@string/btn_open" />
+
+                          <Button
+                              android:id="@+id/btnFolder"
+                              style="?attr/borderlessButtonStyle"
+                              android:layout_width="wrap_content"
+                              android:layout_height="40dp"
+                              android:minWidth="0dp"
+                              android:minHeight="0dp"
+                              android:text="@string/btn_folder" />
+
+                          <Button
+                              android:id="@+id/btnDetail"
+                              style="?attr/borderlessButtonStyle"
+                              android:layout_width="wrap_content"
+                              android:layout_height="40dp"
+                              android:minWidth="0dp"
+                              android:minHeight="0dp"
+                              android:text="@string/btn_detail" />
+                      </LinearLayout>
+                  </LinearLayout>
+              </LinearLayout>
+          </com.google.android.material.card.MaterialCardView>
+          END_OF_FILE_013
+          mkdir -p "app/src/main/res/values"
+          cat > 'app/src/main/res/values/strings.xml' <<'END_OF_FILE_014'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">ಫೈಲ್ ಫೈಂಡರ್</string>
+              <string name="search_hint">ಹುಡುಕಿ: ಅಕೌಂಟ್ ನಂಬರ್, ಹೆಸರು, ಯಾವುದೇ ವಿವರ</string>
+
+              <string name="filter_all">ಎಲ್ಲಾ</string>
+              <string name="filter_image">ಫೋಟೋ</string>
+              <string name="filter_pdf">PDF</string>
+
+              <string name="btn_open">ಓಪನ್</string>
+              <string name="btn_folder">ಫೋಲ್ಡರ್</string>
+              <string name="btn_detail">ವಿವರ</string>
+              <string name="btn_grant">ಫೈಲ್ ಅನುಮತಿ ಕೊಡಿ</string>
+              <string name="btn_scan">ಸ್ಕ್ಯಾನ್ ಮಾಡಿ</string>
+              <string name="btn_stop">ನಿಲ್ಲಿಸಿ</string>
+              <string name="close">ಮುಚ್ಚಿ</string>
+
+              <string name="status_need_permission">ಫೋಟೋ ಮತ್ತು PDF ಓದಲು ಫೈಲ್ ಅನುಮತಿ ಬೇಕು. ಎಲ್ಲವೂ ನಿಮ್ಮ ಫೋನ್‌ನಲ್ಲೇ ನಡೆಯುತ್ತದೆ, ಯಾವುದೂ ಇಂಟರ್ನೆಟ್‌ಗೆ ಹೋಗುವುದಿಲ್ಲ.</string>
+              <string name="status_indexed">ಹುಡುಕಲು ಸಿದ್ಧವಿರುವ ಫೈಲ್‌ಗಳು: %1$d</string>
+              <string name="status_listing">ಫೈಲ್‌ಗಳ ಪಟ್ಟಿ ಮಾಡುತ್ತಿದೆ…</string>
+              <string name="status_scanning">ಓದುತ್ತಿದೆ: %1$d / %2$d</string>
+              <string name="status_first_time">ಮೊದಲ ಬಾರಿ ಸ್ಕ್ಯಾನ್ ಮಾಡಲು ಸಮಯ ಹಿಡಿಯುತ್ತದೆ. ಫೋನ್ ಚಾರ್ಜ್‌ನಲ್ಲಿ ಇಡಿ.</string>
+              <string name="err_no_access">ಫೈಲ್ ಅನುಮತಿ ಇಲ್ಲ. ಮೊದಲು ಅನುಮತಿ ಕೊಡಿ.</string>
+
+              <string name="type_to_search">ಮೇಲೆ ಟೈಪ್ ಮಾಡಿ ಹುಡುಕಿ</string>
+              <string name="no_results">ಏನೂ ಸಿಗಲಿಲ್ಲ</string>
+              <string name="result_count">%1$d ಫಲಿತಾಂಶ</string>
+
+              <string name="file_missing">ಈ ಫೈಲ್ ಈಗ ಇಲ್ಲ</string>
+              <string name="no_viewer">ಈ ಫೈಲ್ ತೆರೆಯಲು ಆ್ಯಪ್ ಸಿಗಲಿಲ್ಲ</string>
+              <string name="folder_copied">ಫೋಲ್ಡರ್ ಹಾದಿ ಕಾಪಿ ಆಯಿತು:\n%1$s</string>
+              <string name="start_failed">ಸ್ಕ್ಯಾನ್ ಶುರು ಮಾಡಲು ಆಗಲಿಲ್ಲ</string>
+              <string name="detail_path">ಸ್ಥಳ: %1$s</string>
+              <string name="detail_text">ಫೈಲ್‌ನಲ್ಲಿ ಓದಿದ ವಿವರ:</string>
+              <string name="no_text">(ಈ ಫೈಲ್‌ನಲ್ಲಿ ಓದಲು ಆಗುವ ಅಕ್ಷರ ಸಿಗಲಿಲ್ಲ)</string>
+
+              <string name="notif_channel">ಸ್ಕ್ಯಾನ್</string>
+          </resources>
+          END_OF_FILE_014
+          mkdir -p "app/src/main/res/values"
+          cat > 'app/src/main/res/values/themes.xml' <<'END_OF_FILE_015'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.FileFinder" parent="Theme.Material3.Light.NoActionBar">
+                  <item name="colorPrimary">#1565C0</item>
+                  <item name="android:statusBarColor">#FAFAFA</item>
+                  <item name="android:windowLightStatusBar">true</item>
+              </style>
+          </resources>
+          END_OF_FILE_015
+          mkdir -p "app/src/main/res/xml"
+          cat > 'app/src/main/res/xml/file_paths.xml' <<'END_OF_FILE_016'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <root-path name="root" path="." />
+          </paths>
+          END_OF_FILE_016
+          cat > 'build.gradle.kts' <<'END_OF_FILE_017'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          END_OF_FILE_017
+          cat > 'gradle.properties' <<'END_OF_FILE_018'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          kotlin.code.style=official
+          END_OF_FILE_018
+          cat > 'settings.gradle.kts' <<'END_OF_FILE_019'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "FileFinder"
+          include(":app")
+          END_OF_FILE_019
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Accept Android licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Build debug APK
+        working-directory: FileFinder
+        run: |
+          set -o pipefail
+          gradle assembleDebug --no-daemon --stacktrace 2>&1 | tee build.log
+
+      - name: Prepare APK
+        run: cp FileFinder/app/build/outputs/apk/debug/app-debug.apk FileFinder.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FileFinder-apk
+          path: FileFinder.apk
+
+      - name: Publish APK to Releases (direct download)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "apk-${{ github.run_number }}" FileFinder.apk \
+            --title "FileFinder APK #${{ github.run_number }}" \
+            --notes "Install FileFinder.apk on your Android phone." \
+            --target "${{ github.sha }}"
+
+      - name: Report build error as an Issue
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo 'Build failed. Copy the text below and send it to Claude.'
+            echo
+            echo '```'
+            tail -n 70 FileFinder/build.log || echo 'no log'
+            echo '```'
+          } > errbody.md
+          gh issue create --title "Build failed #${{ github.run_number }}" --body-file errbody.md
