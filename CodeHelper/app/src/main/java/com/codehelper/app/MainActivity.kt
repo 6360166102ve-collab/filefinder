@@ -11,6 +11,7 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.RecognizerIntent
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -29,6 +30,7 @@ import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -56,6 +58,17 @@ class MainActivity : AppCompatActivity() {
     private val picker =
         registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
             if (uris.isNotEmpty()) addAttachments(uris)
+        }
+
+    private val voice =
+        registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+            val list = r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+            val spoken = list?.firstOrNull()
+            if (!spoken.isNullOrBlank()) {
+                val cur = input.text.toString()
+                input.setText(if (cur.isBlank()) spoken else cur.trimEnd() + " " + spoken)
+                input.setSelection(input.text.length)
+            }
         }
 
     private val saver =
@@ -201,6 +214,11 @@ class MainActivity : AppCompatActivity() {
         attachBtn.setAllCaps(false)
         attachBtn.setOnClickListener { picker.launch(arrayOf("*/*")) }
         bottom.addView(attachBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        val micBtn = Button(this)
+        micBtn.text = "🎤"
+        micBtn.setAllCaps(false)
+        micBtn.setOnClickListener { startVoice() }
+        bottom.addView(micBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         input = EditText(this)
         input.hint = "ಏನು ಬರೆಯಬೇಕು ಅಂತ ಹೇಳಿ…"
         input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
@@ -241,13 +259,26 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun startVoice() {
+        try {
+            val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "kn-IN")
+            i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "kn-IN")
+            i.putExtra(RecognizerIntent.EXTRA_PROMPT, "ಈಗ ಮಾತಾಡಿ…")
+            voice.launch(i)
+        } catch (e: Exception) {
+            Toast.makeText(this, "ಈ ಫೋನ್‌ನಲ್ಲಿ ಮಾತು-ಬರಹ ಸೇವೆ ಸಿಗಲಿಲ್ಲ. ಕೀಬೋರ್ಡ್‌ನ ಮೈಕ್ ಬಳಸಿ.", Toast.LENGTH_LONG).show()
+        }
+    }
+
     private fun showWelcome() {
         val box = assistantBox()
         box.addView(
             tv(
                 "ನಮಸ್ಕಾರ! ನಾನು ಕೋಡ್ ಬರೆಯಲು ಸಹಾಯ ಮಾಡುತ್ತೇನೆ.\n\n" +
                     "• ಕೆಳಗಿನ \"ಫೈಲ್\" ಬಟನ್ ಒತ್ತಿ ನಿಮ್ಮ ಪ್ರಾಜೆಕ್ಟ್‌ನ ಫೈಲ್, ZIP, ಸ್ಕ್ರೀನ್‌ಶಾಟ್ ಅಥವಾ PDF ಸೇರಿಸಿ.\n" +
-                    "• ಏನು ಮಾಡಬೇಕು ಅಂತ ಕನ್ನಡದಲ್ಲೇ ಬರೆಯಿರಿ.\n" +
+                    "• ಏನು ಮಾಡಬೇಕು ಅಂತ ಕನ್ನಡದಲ್ಲೇ ಬರೆಯಿರಿ, ಅಥವಾ 🎤 ಒತ್ತಿ ಮಾತಾಡಿ.\n" +
                     "• ಉತ್ತರ ಮಧ್ಯದಲ್ಲಿ ನಿಂತರೆ ಆ್ಯಪ್ ತಾನಾಗಿ ಮುಂದುವರಿಸುತ್ತದೆ.\n" +
                     "• ಕೋಡ್ ಪಕ್ಕದ \"ಕಾಪಿ\" ಅಥವಾ \"ಉಳಿಸಿ\" ಒತ್ತಿ.\n\n" +
                     "ಮೊದಲು ಸೆಟ್ಟಿಂಗ್ಸ್‌ನಲ್ಲಿ ಉಚಿತ API key ಹಾಕಬೇಕು."
