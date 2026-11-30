@@ -17,7 +17,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.Button
 import android.widget.EditText
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -30,7 +29,6 @@ import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
-import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -38,7 +36,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var msgBox: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var input: EditText
-    private lateinit var sendBtn: Button
+    private lateinit var sendBtn: TextView
     private lateinit var attachBar: LinearLayout
     private lateinit var attachInfo: TextView
 
@@ -46,6 +44,10 @@ class MainActivity : AppCompatActivity() {
     private val pending = ArrayList<Attach>()
     private val holder = ConnHolder()
     private val ui = Handler(Looper.getMainLooper())
+
+    private var welcomeView: View? = null
+    private var uploading = 0
+    private var uploadNote = ""
 
     @Volatile
     private var running = false
@@ -93,7 +95,7 @@ class MainActivity : AppCompatActivity() {
                 "continuing partially finished projects. The user often writes in Kannada. " +
                 "Reply in the language the user writes in (Kannada or English), but keep code, " +
                 "identifiers and code comments in English unless asked otherwise. " +
-                "Read all attached files and screenshots carefully and keep the existing style, " +
+                "Read all attached files, screenshots, PDFs and videos carefully and keep the existing style, " +
                 "structure and names. When asked to write or change code, always give COMPLETE " +
                 "files (never write '...rest unchanged' or leave placeholders), each in its own " +
                 "fenced code block, with the file path on the line just before the block. " +
@@ -105,6 +107,15 @@ class MainActivity : AppCompatActivity() {
             "Continue exactly from where you stopped. Do not repeat anything already written."
 
         private const val MAX_AUTO_CONTINUE = 6
+
+        private const val SEND = "↑"
+        private const val STOP = "■"
+
+        private const val C_BG = 0xFFFAF9F5.toInt()
+        private const val C_TEXT = 0xFF1F1E1D.toInt()
+        private const val C_ACCENT = 0xFFC96442.toInt()
+        private const val C_BORDER = 0xFFE8E6DC.toInt()
+        private const val C_MUTED = 0xFF6B6A68.toInt()
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -117,7 +128,7 @@ class MainActivity : AppCompatActivity() {
         return g
     }
 
-    private fun tv(text: String, size: Float = 15f, color: Int = 0xFF1B1B1F.toInt()): TextView {
+    private fun tv(text: String, size: Float = 15f, color: Int = C_TEXT): TextView {
         val t = TextView(this)
         t.text = text
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
@@ -130,9 +141,23 @@ class MainActivity : AppCompatActivity() {
         val t = TextView(this)
         t.text = label
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        t.setTextColor(0xFF1565C0.toInt())
+        t.setTextColor(C_ACCENT)
         t.setPadding(dp(10), dp(6), dp(10), dp(6))
         t.setOnClickListener { onClick() }
+        return t
+    }
+
+    private fun roundBtn(label: String, fill: Int, textColor: Int, onClick: () -> Unit): TextView {
+        val t = TextView(this)
+        t.text = label
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+        t.setTextColor(textColor)
+        t.gravity = Gravity.CENTER
+        t.background = bg(fill, 20)
+        t.setOnClickListener { onClick() }
+        val p = LinearLayout.LayoutParams(dp(40), dp(40))
+        p.setMargins(dp(4), 0, dp(4), 0)
+        t.layoutParams = p
         return t
     }
 
@@ -142,19 +167,18 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
-        root.setBackgroundColor(0xFFF5F6F8.toInt())
+        root.setBackgroundColor(C_BG)
 
         // ಮೇಲಿನ ಪಟ್ಟಿ
         val top = LinearLayout(this)
         top.orientation = LinearLayout.HORIZONTAL
         top.gravity = Gravity.CENTER_VERTICAL
-        top.setBackgroundColor(Color.WHITE)
-        top.setPadding(dp(14), dp(8), dp(6), dp(8))
+        top.setPadding(dp(16), dp(8), dp(6), dp(8))
         val title = TextView(this)
         title.text = "ಕೋಡ್ ಸಹಾಯಕ"
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 19f)
-        title.setTypeface(null, Typeface.BOLD)
-        title.setTextColor(0xFF1B1B1F.toInt())
+        title.setTypeface(Typeface.SERIF, Typeface.BOLD)
+        title.setTextColor(C_TEXT)
         top.addView(title, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         top.addView(smallBtn("ಹೊಸ ಚಾಟ್") { newChat() })
         top.addView(smallBtn("ಸೆಟ್ಟಿಂಗ್ಸ್") { showSettings() })
@@ -184,60 +208,71 @@ class MainActivity : AppCompatActivity() {
         attachBar = LinearLayout(this)
         attachBar.orientation = LinearLayout.HORIZONTAL
         attachBar.gravity = Gravity.CENTER_VERTICAL
-        attachBar.setBackgroundColor(0xFFFFF4D6.toInt())
+        attachBar.background = bg(0xFFFFF1E6.toInt(), 12, C_BORDER)
         attachBar.setPadding(dp(12), dp(4), dp(4), dp(4))
         attachInfo = TextView(this)
         attachInfo.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-        attachInfo.setTextColor(0xFF1B1B1F.toInt())
+        attachInfo.setTextColor(C_TEXT)
         attachBar.addView(attachInfo, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         attachBar.addView(smallBtn("ತೆಗೆಯಿರಿ") {
             pending.clear()
             refreshAttachBar()
         })
         attachBar.visibility = View.GONE
-        root.addView(
-            attachBar,
+        val abp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        abp.setMargins(dp(12), dp(4), dp(12), dp(2))
+        root.addView(attachBar, abp)
+
+        // ಟೈಪ್ ಮಾಡುವ ಕಾರ್ಡ್
+        val card = LinearLayout(this)
+        card.orientation = LinearLayout.VERTICAL
+        card.background = bg(Color.WHITE, 24, C_BORDER)
+        card.setPadding(dp(6), dp(4), dp(6), dp(6))
+
+        input = EditText(this)
+        input.hint = "ಏನು ಮಾಡೋಣ? ಇಲ್ಲಿ ಬರೆಯಿರಿ ಅಥವಾ 🎤 ಒತ್ತಿ ಮಾತಾಡಿ…"
+        input.background = null
+        input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+        input.maxLines = 6
+        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+        input.setTextColor(C_TEXT)
+        input.setHintTextColor(C_MUTED)
+        input.setPadding(dp(12), dp(10), dp(12), dp(6))
+        card.addView(
+            input,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
 
-        // ಟೈಪ್ ಮಾಡುವ ಸಾಲು
-        val bottom = LinearLayout(this)
-        bottom.orientation = LinearLayout.HORIZONTAL
-        bottom.gravity = Gravity.CENTER_VERTICAL
-        bottom.setBackgroundColor(Color.WHITE)
-        bottom.setPadding(dp(6), dp(6), dp(6), dp(6))
-        val attachBtn = Button(this)
-        attachBtn.text = "ಫೈಲ್"
-        attachBtn.setAllCaps(false)
-        attachBtn.setOnClickListener { picker.launch(arrayOf("*/*")) }
-        bottom.addView(attachBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        val micBtn = Button(this)
-        micBtn.text = "🎤"
-        micBtn.setAllCaps(false)
-        micBtn.setOnClickListener { startVoice() }
-        bottom.addView(micBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        input = EditText(this)
-        input.hint = "ಏನು ಬರೆಯಬೇಕು ಅಂತ ಹೇಳಿ…"
-        input.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-            InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
-        input.maxLines = 6
-        input.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        bottom.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        sendBtn = Button(this)
-        sendBtn.text = "ಕಳುಹಿಸಿ"
-        sendBtn.setAllCaps(false)
-        sendBtn.setOnClickListener { send() }
-        bottom.addView(sendBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        root.addView(
-            bottom,
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.gravity = Gravity.CENTER_VERTICAL
+        row.addView(roundBtn("＋", 0xFFF1EFE8.toInt(), C_TEXT) { showAttachMenu() })
+        val spacer = View(this)
+        row.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
+        row.addView(roundBtn("🎤", 0xFFF1EFE8.toInt(), C_TEXT) { startVoice() })
+        sendBtn = roundBtn(SEND, C_ACCENT, Color.WHITE) { send() }
+        row.addView(sendBtn)
+        card.addView(
+            row,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
+
+        val cp = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        cp.setMargins(dp(10), dp(4), dp(10), dp(10))
+        root.addView(card, cp)
 
         setContentView(root)
 
@@ -259,6 +294,75 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ------------------------------------------------------------- ಹೋಮ್ ಪೇಜ್
+
+    private fun chip(label: String, onClick: () -> Unit): TextView {
+        val t = TextView(this)
+        t.text = label
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        t.setTextColor(C_TEXT)
+        t.background = bg(Color.WHITE, 16, C_BORDER)
+        t.setPadding(dp(16), dp(14), dp(16), dp(14))
+        t.setOnClickListener { onClick() }
+        val p = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        p.setMargins(dp(24), dp(6), dp(24), dp(6))
+        t.layoutParams = p
+        return t
+    }
+
+    private fun showWelcome() {
+        val w = LinearLayout(this)
+        w.orientation = LinearLayout.VERTICAL
+        w.gravity = Gravity.CENTER_HORIZONTAL
+        w.setPadding(0, dp(48), 0, dp(16))
+
+        val icon = TextView(this)
+        icon.text = "✦"
+        icon.setTextSize(TypedValue.COMPLEX_UNIT_SP, 44f)
+        icon.setTextColor(C_ACCENT)
+        icon.gravity = Gravity.CENTER
+        w.addView(icon)
+
+        val hi = TextView(this)
+        hi.text = "ನಮಸ್ಕಾರ!\nಏನು ಕೋಡ್ ಮಾಡೋಣ?"
+        hi.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+        hi.setTypeface(Typeface.SERIF, Typeface.NORMAL)
+        hi.setTextColor(C_TEXT)
+        hi.gravity = Gravity.CENTER
+        hi.setPadding(dp(16), dp(10), dp(16), dp(22))
+        w.addView(hi)
+
+        if (store.key.isEmpty()) {
+            w.addView(chip("⚙  ಮೊದಲು ಸೆಟ್ಟಿಂಗ್ಸ್‌ನಲ್ಲಿ ಉಚಿತ API key ಹಾಕಿ") { showSettings(true) })
+        }
+        w.addView(chip("📎  ಫೈಲ್, ZIP ಅಥವಾ PDF ಸೇರಿಸಿ") { pickKind("file") })
+        w.addView(chip("🖼  ಫೋಟೋ / ಸ್ಕ್ರೀನ್‌ಶಾಟ್ ತೋರಿಸಿ") { pickKind("image") })
+        w.addView(chip("🎬  ವೀಡಿಯೋ ತೋರಿಸಿ") { pickKind("video") })
+        w.addView(chip("🎤  ಮಾತಾಡಿ ಹೇಳಿ") { startVoice() })
+
+        welcomeView = w
+        msgBox.addView(
+            w,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+    }
+
+    private fun hideWelcome() {
+        val w = welcomeView
+        if (w != null) {
+            msgBox.removeView(w)
+            welcomeView = null
+        }
+    }
+
+    // ------------------------------------------------------------- ಮೈಕ್
+
     private fun startVoice() {
         try {
             val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
@@ -272,20 +376,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun showWelcome() {
-        val box = assistantBox()
-        box.addView(
-            tv(
-                "ನಮಸ್ಕಾರ! ನಾನು ಕೋಡ್ ಬರೆಯಲು ಸಹಾಯ ಮಾಡುತ್ತೇನೆ.\n\n" +
-                    "• ಕೆಳಗಿನ \"ಫೈಲ್\" ಬಟನ್ ಒತ್ತಿ ನಿಮ್ಮ ಪ್ರಾಜೆಕ್ಟ್‌ನ ಫೈಲ್, ZIP, ಸ್ಕ್ರೀನ್‌ಶಾಟ್ ಅಥವಾ PDF ಸೇರಿಸಿ.\n" +
-                    "• ಏನು ಮಾಡಬೇಕು ಅಂತ ಕನ್ನಡದಲ್ಲೇ ಬರೆಯಿರಿ, ಅಥವಾ 🎤 ಒತ್ತಿ ಮಾತಾಡಿ.\n" +
-                    "• ಉತ್ತರ ಮಧ್ಯದಲ್ಲಿ ನಿಂತರೆ ಆ್ಯಪ್ ತಾನಾಗಿ ಮುಂದುವರಿಸುತ್ತದೆ.\n" +
-                    "• ಕೋಡ್ ಪಕ್ಕದ \"ಕಾಪಿ\" ಅಥವಾ \"ಉಳಿಸಿ\" ಒತ್ತಿ.\n\n" +
-                    "ಮೊದಲು ಸೆಟ್ಟಿಂಗ್ಸ್‌ನಲ್ಲಿ ಉಚಿತ API key ಹಾಕಬೇಕು."
-            )
-        )
-    }
-
     // ------------------------------------------------------------- ಸೆಟ್ಟಿಂಗ್ಸ್
 
     private fun showSettings(first: Boolean = false) {
@@ -295,15 +385,12 @@ class MainActivity : AppCompatActivity() {
 
         wrap.addView(
             tv(
-                "1) \"ಕೀ ಪಡೆಯಿರಿ\" ಒತ್ತಿ, Google ಖಾತೆಯಲ್ಲಿ ಲಾಗಿನ್ ಆಗಿ, ಉಚಿತ API key ಮಾಡಿ ಕಾಪಿ ಮಾಡಿ.\n" +
+                "1) \"ಕೀ ಪಡೆಯಿರಿ\" ಒತ್ತಿ, Google ಖಾತೆಯಲ್ಲಿ ಲಾಗಿನ್ ಆಗಿ, ಉಚಿತ API key ಕಾಪಿ ಮಾಡಿ.\n" +
                     "2) ಕೆಳಗೆ ಅಂಟಿಸಿ (paste) ಮಾಡಿ \"ಉಳಿಸಿ\" ಒತ್ತಿ.",
                 13f
             )
         )
-        val getKey = Button(this)
-        getKey.text = "ಕೀ ಪಡೆಯಿರಿ (aistudio.google.com)"
-        getKey.setAllCaps(false)
-        getKey.setOnClickListener {
+        val getKey = smallBtn("ಕೀ ಪಡೆಯಿರಿ (aistudio.google.com)") {
             try {
                 startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com/apikey")))
             } catch (e: Exception) {
@@ -324,10 +411,7 @@ class MainActivity : AppCompatActivity() {
         modelEdit.setSingleLine(true)
         wrap.addView(modelEdit)
 
-        val listBtn = Button(this)
-        listBtn.text = "ಮಾಡೆಲ್ ಪಟ್ಟಿ ನೋಡಿ"
-        listBtn.setAllCaps(false)
-        listBtn.setOnClickListener {
+        val listBtn = smallBtn("ಮಾಡೆಲ್ ಪಟ್ಟಿ ನೋಡಿ") {
             val k = keyEdit.text.toString().trim()
             if (k.isEmpty()) {
                 Toast.makeText(this, "ಮೊದಲು API key ಹಾಕಿ", Toast.LENGTH_SHORT).show()
@@ -385,41 +469,96 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // ------------------------------------------------------------- ಫೈಲ್ ಸೇರಿಸುವುದು
+    // ------------------------------------------------------------- ಫೈಲ್ / ಫೋಟೋ / ವೀಡಿಯೋ ಸೇರಿಸುವುದು
+
+    private fun showAttachMenu() {
+        val items = arrayOf("📎  ಫೈಲ್, ZIP, PDF", "🖼  ಫೋಟೋ / ಸ್ಕ್ರೀನ್‌ಶಾಟ್", "🎬  ವೀಡಿಯೋ / ಆಡಿಯೋ")
+        AlertDialog.Builder(this)
+            .setItems(items) { _, i ->
+                when (i) {
+                    0 -> pickKind("file")
+                    1 -> pickKind("image")
+                    else -> pickKind("video")
+                }
+            }
+            .show()
+    }
+
+    private fun pickKind(kind: String) {
+        if (store.key.isEmpty() && kind == "video") {
+            Toast.makeText(this, "ವೀಡಿಯೋ ಅಪ್ಲೋಡ್‌ಗೆ ಮೊದಲು API key ಹಾಕಿ", Toast.LENGTH_LONG).show()
+            showSettings(true)
+            return
+        }
+        val types = when (kind) {
+            "image" -> arrayOf("image/*")
+            "video" -> arrayOf("video/*", "audio/*")
+            else -> arrayOf("*/*")
+        }
+        picker.launch(types)
+    }
 
     private fun addAttachments(uris: List<Uri>) {
-        Toast.makeText(this, "ಫೈಲ್ ಓದುತ್ತಿದೆ…", Toast.LENGTH_SHORT).show()
-        Thread {
-            for (u in uris) {
+        val key = store.key
+        for (u in uris) {
+            val shortName = Files.displayName(this, u)
+            uploading++
+            uploadNote = "⏳ $shortName ಓದುತ್ತಿದೆ…"
+            refreshAttachBar()
+            Thread {
                 try {
-                    val a = Files.process(this, u)
-                    val total = pending.sumOf { it.approxBytes } + a.approxBytes
-                    if (total > 18 * 1024 * 1024) {
+                    val a = Files.process(this, u, key) { p ->
                         ui.post {
-                            Toast.makeText(this, "ಒಂದೇ ಸಲ ತುಂಬಾ ಜಾಸ್ತಿ ಫೈಲ್. ಕೆಲವನ್ನು ಬಿಟ್ಟು ಕಳುಹಿಸಿ.", Toast.LENGTH_LONG).show()
-                        }
-                    } else {
-                        ui.post {
-                            pending.add(a)
+                            uploadNote = "⏳ $shortName: $p"
                             refreshAttachBar()
                         }
                     }
+                    ui.post {
+                        val total = pending.sumOf { it.approxBytes } + a.approxBytes
+                        if (total > 18 * 1024 * 1024) {
+                            Toast.makeText(this, "ಒಂದೇ ಸಲ ತುಂಬಾ ಜಾಸ್ತಿ ಫೈಲ್. ಕೆಲವನ್ನು ಬಿಟ್ಟು ಕಳುಹಿಸಿ.", Toast.LENGTH_LONG).show()
+                        } else {
+                            pending.add(a)
+                        }
+                        uploading--
+                        refreshAttachBar()
+                    }
                 } catch (e: AttachException) {
-                    ui.post { Toast.makeText(this, e.message, Toast.LENGTH_LONG).show() }
+                    ui.post {
+                        uploading--
+                        refreshAttachBar()
+                        Toast.makeText(this, e.message, Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: ApiError) {
+                    ui.post {
+                        uploading--
+                        refreshAttachBar()
+                        Toast.makeText(this, friendlyError(e), Toast.LENGTH_LONG).show()
+                    }
                 } catch (e: Throwable) {
-                    ui.post { Toast.makeText(this, "ಫೈಲ್ ಓದಲು ಆಗಲಿಲ್ಲ", Toast.LENGTH_LONG).show() }
+                    ui.post {
+                        uploading--
+                        refreshAttachBar()
+                        Toast.makeText(this, "ಫೈಲ್ ಓದಲು ಆಗಲಿಲ್ಲ", Toast.LENGTH_LONG).show()
+                    }
                 }
-            }
-        }.start()
+            }.start()
+        }
     }
 
     private fun refreshAttachBar() {
-        if (pending.isEmpty()) {
+        if (pending.isEmpty() && uploading <= 0) {
             attachBar.visibility = View.GONE
-        } else {
-            attachBar.visibility = View.VISIBLE
-            attachInfo.text = "ಸೇರಿಸಿದ್ದು: " + pending.joinToString(", ") { it.label }
+            return
         }
+        attachBar.visibility = View.VISIBLE
+        val sb = StringBuilder()
+        if (pending.isNotEmpty()) sb.append("ಸೇರಿಸಿದ್ದು: ").append(pending.joinToString(", ") { it.label })
+        if (uploading > 0) {
+            if (sb.isNotEmpty()) sb.append("\n")
+            sb.append(uploadNote)
+        }
+        attachInfo.text = sb.toString()
     }
 
     // ------------------------------------------------------------- ಸಂದೇಶ ಕಳುಹಿಸುವುದು
@@ -437,6 +576,7 @@ class MainActivity : AppCompatActivity() {
                 refreshAttachBar()
                 store.saveChat(history)
                 msgBox.removeAllViews()
+                welcomeView = null
                 showWelcome()
             }
             .setNegativeButton("ಇಲ್ಲ", null)
@@ -459,8 +599,14 @@ class MainActivity : AppCompatActivity() {
             showSettings(true)
             return
         }
+        if (uploading > 0) {
+            Toast.makeText(this, "ಫೈಲ್ ಅಪ್ಲೋಡ್ ಆಗುತ್ತಿದೆ, ಸ್ವಲ್ಪ ಕಾಯಿರಿ", Toast.LENGTH_SHORT).show()
+            return
+        }
         val text = input.text.toString().trim()
         if (text.isEmpty() && pending.isEmpty()) return
+
+        hideWelcome()
 
         val parts = JSONArray()
         for (a in pending) parts.put(a.part)
@@ -488,7 +634,7 @@ class MainActivity : AppCompatActivity() {
 
         running = true
         cancelFlag = false
-        sendBtn.text = "ನಿಲ್ಲಿಸಿ"
+        sendBtn.text = STOP
 
         val model = store.model
         val maxTokens = store.maxTokens
@@ -520,17 +666,33 @@ class MainActivity : AppCompatActivity() {
                         )
                     }
                     val before = acc.length
-                    val finish = Api.stream(
-                        key, model, contents, system, maxTokens, { cancelFlag }, holder
-                    ) { piece ->
-                        acc.append(piece)
-                        val now = System.currentTimeMillis()
-                        if (now - lastPost > 150) {
-                            lastPost = now
-                            val snapshot = acc.toString()
-                            ui.post {
-                                streamView.text = snapshot
-                                scrollDown()
+                    var finish: String? = null
+                    var attempt = 0
+                    while (true) {
+                        try {
+                            finish = Api.stream(
+                                key, model, contents, system, maxTokens, { cancelFlag }, holder
+                            ) { piece ->
+                                acc.append(piece)
+                                val now = System.currentTimeMillis()
+                                if (now - lastPost > 150) {
+                                    lastPost = now
+                                    val snapshot = acc.toString()
+                                    ui.post {
+                                        streamView.text = snapshot
+                                        scrollDown()
+                                    }
+                                }
+                            }
+                            break
+                        } catch (e: ApiError) {
+                            val busy = e.code == 503 || e.code == 500
+                            if (busy && attempt < 3 && acc.length == before && !cancelFlag) {
+                                attempt++
+                                ui.post { streamView.text = "ಸರ್ವರ್ ಬ್ಯುಸಿ ಇದೆ, ಮತ್ತೆ ಪ್ರಯತ್ನಿಸುತ್ತಿದೆ ($attempt/3)…" }
+                                Thread.sleep(3000L * attempt)
+                            } else {
+                                throw e
                             }
                         }
                     }
@@ -555,7 +717,7 @@ class MainActivity : AppCompatActivity() {
     private fun finishTurn(box: LinearLayout, userMsg: Msg, text: String, error: Throwable?, typed: String) {
         running = false
         cancelFlag = false
-        sendBtn.text = "ಕಳುಹಿಸಿ"
+        sendBtn.text = SEND
 
         if (text.isBlank()) {
             // ಉತ್ತರ ಏನೂ ಬರಲಿಲ್ಲ: ಈ ಸಂದೇಶವನ್ನು ಇತಿಹಾಸದಿಂದ ತೆಗೆದು, ಟೈಪ್ ಮಾಡಿದ್ದನ್ನು ವಾಪಸ್ ಕೊಡುತ್ತೇವೆ
@@ -585,6 +747,8 @@ class MainActivity : AppCompatActivity() {
                     "ಸ್ವಲ್ಪ ಹೊತ್ತು ಕಾದು ಮತ್ತೆ ಕಳುಹಿಸಿ.\n\n(" + e.message + ")"
                 400, 403 -> "API key ಸರಿ ಇಲ್ಲ, ಅಥವಾ ಕೇಳಿದ್ದು ಸ್ವೀಕಾರ ಆಗಲಿಲ್ಲ. ಸೆಟ್ಟಿಂಗ್ಸ್ ನೋಡಿ.\n\n(" + e.message + ")"
                 404 -> "ಮಾಡೆಲ್ ಹೆಸರು ಸರಿ ಇಲ್ಲ. ಸೆಟ್ಟಿಂಗ್ಸ್‌ನಲ್ಲಿ \"ಮಾಡೆಲ್ ಪಟ್ಟಿ ನೋಡಿ\" ಒತ್ತಿ ಆರಿಸಿ.\n\n(" + e.message + ")"
+                500, 503 -> "ಗೂಗಲ್ ಸರ್ವರ್ ಈಗ ಬ್ಯುಸಿ ಇದೆ. ಸ್ವಲ್ಪ ಹೊತ್ತು ಕಾದು ಮತ್ತೆ ಕಳುಹಿಸಿ, " +
+                    "ಅಥವಾ ಸೆಟ್ಟಿಂಗ್ಸ್‌ನಲ್ಲಿ ಬೇರೆ ಮಾಡೆಲ್ ಆರಿಸಿ.\n\n(" + e.message + ")"
                 else -> "ಸೇವೆಯಿಂದ ದೋಷ ${e.code}:\n" + e.message
             }
         }
@@ -600,11 +764,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun userBubble(text: String) {
         val t = tv(text)
-        t.background = bg(0xFFDCEBFF.toInt())
-        t.setPadding(dp(12), dp(8), dp(12), dp(8))
+        t.background = bg(0xFFF0EEE6.toInt())
+        t.setPadding(dp(14), dp(10), dp(14), dp(10))
         val p = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         p.gravity = Gravity.END
-        p.setMargins(dp(48), dp(6), dp(10), dp(6))
+        p.setMargins(dp(48), dp(8), dp(12), dp(8))
         msgBox.addView(t, p)
         scrollDown()
     }
@@ -612,10 +776,9 @@ class MainActivity : AppCompatActivity() {
     private fun assistantBox(): LinearLayout {
         val b = LinearLayout(this)
         b.orientation = LinearLayout.VERTICAL
-        b.background = bg(Color.WHITE, 14, 0xFFE0E3E8.toInt())
-        b.setPadding(dp(12), dp(8), dp(12), dp(8))
+        b.setPadding(dp(16), dp(8), dp(16), dp(8))
         val p = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        p.setMargins(dp(10), dp(6), dp(10), dp(6))
+        p.setMargins(0, dp(6), 0, dp(6))
         msgBox.addView(b, p)
         scrollDown()
         return b
@@ -627,7 +790,7 @@ class MainActivity : AppCompatActivity() {
         for ((i, p) in parts.withIndex()) {
             if (i % 2 == 0) {
                 val s = p.trim('\n')
-                if (s.isNotBlank()) box.addView(tv(s))
+                if (s.isNotBlank()) box.addView(tv(s, 16f))
             } else {
                 val nl = p.indexOf('\n')
                 val lang = if (nl >= 0) p.substring(0, nl).trim() else ""
@@ -646,21 +809,21 @@ class MainActivity : AppCompatActivity() {
     private fun codeView(lang: String, code: String): View {
         val w = LinearLayout(this)
         w.orientation = LinearLayout.VERTICAL
-        w.background = bg(0xFF1E2430.toInt(), 10)
+        w.background = bg(0xFF262624.toInt(), 12)
         val head = LinearLayout(this)
         head.orientation = LinearLayout.HORIZONTAL
         head.gravity = Gravity.CENTER_VERTICAL
         val l = TextView(this)
         l.text = if (lang.isBlank()) "code" else lang
         l.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        l.setTextColor(0xFF9AA5B8.toInt())
-        l.setPadding(dp(10), dp(6), 0, dp(6))
+        l.setTextColor(0xFFB5B3AD.toInt())
+        l.setPadding(dp(12), dp(6), 0, dp(6))
         head.addView(l, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         val cb = smallBtn("ಕಾಪಿ") { copy(code) }
-        cb.setTextColor(0xFF8AB4F8.toInt())
+        cb.setTextColor(0xFFE8A07F.toInt())
         head.addView(cb)
         val sb = smallBtn("ಉಳಿಸಿ") { save("code." + extFor(lang), code) }
-        sb.setTextColor(0xFF8AB4F8.toInt())
+        sb.setTextColor(0xFFE8A07F.toInt())
         head.addView(sb)
         w.addView(head)
         val hs = HorizontalScrollView(this)
@@ -668,9 +831,9 @@ class MainActivity : AppCompatActivity() {
         t.text = code
         t.typeface = Typeface.MONOSPACE
         t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-        t.setTextColor(0xFFE6EAF2.toInt())
+        t.setTextColor(0xFFEDEBE6.toInt())
         t.setTextIsSelectable(true)
-        t.setPadding(dp(10), 0, dp(10), dp(10))
+        t.setPadding(dp(12), 0, dp(12), dp(12))
         hs.addView(t)
         w.addView(hs)
         val p = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)

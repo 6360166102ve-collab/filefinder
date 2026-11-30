@@ -66,13 +66,13 @@ object Files {
 
     private fun textPart(s: String): JSONObject = JSONObject().put("text", s)
 
-    fun process(ctx: Context, uri: Uri): Attach {
+    fun process(ctx: Context, uri: Uri, key: String, progress: (String) -> Unit): Attach {
         val name = displayName(ctx, uri)
         val mime = ctx.contentResolver.getType(uri) ?: ""
         val e = ext(name)
 
         if (mime.startsWith("video/") || mime.startsWith("audio/")) {
-            throw AttachException("$name: ವೀಡಿಯೋ/ಆಡಿಯೋ ಬೆಂಬಲ ಇಲ್ಲ. ವೀಡಿಯೋ ಬದಲು ಸ್ಕ್ರೀನ್‌ಶಾಟ್ ಕಳುಹಿಸಿ.")
+            return media(ctx, uri, name, mime, key, progress)
         }
 
         if (mime.startsWith("image/")) {
@@ -101,6 +101,38 @@ object Files {
         }
         val part = textPart("===== FILE: $name =====\n$s\n===== END OF $name =====\n")
         return Attach("$name$note", part, s.length)
+    }
+
+    private fun fileSize(ctx: Context, uri: Uri): Long {
+        ctx.contentResolver.query(uri, null, null, null, null)?.use { c ->
+            val i = c.getColumnIndex(OpenableColumns.SIZE)
+            if (i >= 0 && c.moveToFirst() && !c.isNull(i)) return c.getLong(i)
+        }
+        return -1L
+    }
+
+    private fun media(
+        ctx: Context,
+        uri: Uri,
+        name: String,
+        mime: String,
+        key: String,
+        progress: (String) -> Unit
+    ): Attach {
+        val size = fileSize(ctx, uri)
+        if (size <= 0) throw AttachException("$name: ಫೈಲ್ ಗಾತ್ರ ಗೊತ್ತಾಗಲಿಲ್ಲ")
+        if (size > 400L * 1024 * 1024) throw AttachException("$name: ತುಂಬಾ ದೊಡ್ಡದು (400 MB ಗಿಂತ ಕಡಿಮೆ ಇರಲಿ)")
+        val res = Api.uploadFile(
+            key, mime, name, size,
+            { ctx.contentResolver.openInputStream(uri) ?: throw AttachException("$name: ಓದಲು ಆಗಲಿಲ್ಲ") },
+            progress
+        )
+        val part = JSONObject().put(
+            "file_data",
+            JSONObject().put("mime_type", res.second).put("file_uri", res.first)
+        )
+        val kind = if (mime.startsWith("audio/")) "ಆಡಿಯೋ" else "ವೀಡಿಯೋ"
+        return Attach("$kind $name", part, 1000)
     }
 
     private fun image(ctx: Context, uri: Uri, name: String): Attach {

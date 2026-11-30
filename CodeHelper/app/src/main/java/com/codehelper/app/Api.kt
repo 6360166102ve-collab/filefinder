@@ -3,6 +3,7 @@ package com.codehelper.app
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
@@ -107,6 +108,130 @@ object Api {
             } catch (e: Exception) {
             }
         }
+    }
+
+
+    /**
+     * ದೊಡ್ಡ ಫೈಲ್ (ವೀಡಿಯೋ/ಆಡಿಯೋ) ಅನ್ನು Gemini Files API ಗೆ ಅಪ್ಲೋಡ್ ಮಾಡುತ್ತದೆ.
+     * ಪ್ರೊಸೆಸ್ ಆಗುವವರೆಗೆ ಕಾಯುತ್ತದೆ. ಹಿಂತಿರುಗಿಸುವುದು: (file_uri, mime_type)
+     */
+    fun uploadFile(
+        key: String,
+        mime: String,
+        name: String,
+        size: Long,
+        open: () -> InputStream,
+        onProgress: (String) -> Unit
+    ): Pair<String, String> {
+        // 1) ಅಪ್ಲೋಡ್ ಶುರು ಮಾಡುವ ವಿನಂತಿ
+        val start = URL("https://generativelanguage.googleapis.com/upload/v1beta/files")
+            .openConnection() as HttpURLConnection
+        val uploadUrl: String
+        try {
+            start.requestMethod = "POST"
+            start.connectTimeout = 30000
+            start.readTimeout = 60000
+            start.doOutput = true
+            start.setRequestProperty("x-goog-api-key", key)
+            start.setRequestProperty("X-Goog-Upload-Protocol", "resumable")
+            start.setRequestProperty("X-Goog-Upload-Command", "start")
+            start.setRequestProperty("X-Goog-Upload-Header-Content-Length", size.toString())
+            start.setRequestProperty("X-Goog-Upload-Header-Content-Type", mime)
+            start.setRequestProperty("Content-Type", "application/json")
+            val meta = JSONObject().put("file", JSONObject().put("display_name", name)).toString()
+            start.outputStream.use { it.write(meta.toByteArray(Charsets.UTF_8)) }
+            val code = start.responseCode
+            if (code !in 200..299) {
+                val err = start.errorStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+                throw ApiError(code, extractMessage(err))
+            }
+            uploadUrl = start.getHeaderField("X-Goog-Upload-URL")
+                ?: throw ApiError(500, "Upload URL not returned")
+        } finally {
+            try {
+                start.disconnect()
+            } catch (e: Exception) {
+            }
+        }
+
+        // 2) ಬೈಟ್‌ಗಳನ್ನು ಕಳುಹಿಸುವುದು
+        val up = URL(uploadUrl).openConnection() as HttpURLConnection
+        val fileJson: JSONObject
+        try {
+            up.requestMethod = "POST"
+            up.connectTimeout = 30000
+            up.readTimeout = 300000
+            up.doOutput = true
+            up.setFixedLengthStreamingMode(size)
+            up.setRequestProperty("X-Goog-Upload-Offset", "0")
+            up.setRequestProperty("X-Goog-Upload-Command", "upload, finalize")
+            up.setRequestProperty("Content-Length", size.toString())
+            open().use { input ->
+                up.outputStream.use { out ->
+                    val buf = ByteArray(64 * 1024)
+                    var sent = 0L
+                    var lastPct = -1
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        sent += n
+                        val pct = if (size > 0) (sent * 100 / size).toInt() else 0
+                        if (pct != lastPct) {
+                            lastPct = pct
+                            onProgress("$pct%")
+                        }
+                    }
+                }
+            }
+            val code = up.responseCode
+            if (code !in 200..299) {
+                val err = up.errorStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+                throw ApiError(code, extractMessage(err))
+            }
+            val txt = up.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            fileJson = JSONObject(txt).getJSONObject("file")
+        } finally {
+            try {
+                up.disconnect()
+            } catch (e: Exception) {
+            }
+        }
+
+        // 3) ಪ್ರೊಸೆಸ್ ಆಗುವವರೆಗೆ ಕಾಯುವುದು
+        var state = fileJson.optString("state", "ACTIVE")
+        val fname = fileJson.getString("name")
+        var uri = fileJson.getString("uri")
+        var mt = fileJson.optString("mimeType", mime)
+        var waited = 0
+        while (state == "PROCESSING") {
+            onProgress("ಪ್ರೊಸೆಸ್ ಆಗುತ್ತಿದೆ")
+            Thread.sleep(2000)
+            waited += 2
+            if (waited > 600) throw ApiError(504, "Processing took too long")
+            val g = URL("$BASE/$fname").openConnection() as HttpURLConnection
+            try {
+                g.connectTimeout = 30000
+                g.readTimeout = 60000
+                g.setRequestProperty("x-goog-api-key", key)
+                val code = g.responseCode
+                if (code !in 200..299) {
+                    val err = g.errorStream?.bufferedReader(Charsets.UTF_8)?.readText() ?: ""
+                    throw ApiError(code, extractMessage(err))
+                }
+                val j = JSONObject(g.inputStream.bufferedReader(Charsets.UTF_8).readText())
+                state = j.optString("state", "ACTIVE")
+                uri = j.optString("uri", uri)
+                mt = j.optString("mimeType", mt)
+            } finally {
+                try {
+                    g.disconnect()
+                } catch (e: Exception) {
+                }
+            }
+        }
+        if (state == "FAILED") throw ApiError(422, "File processing failed")
+        return Pair(uri, mt)
     }
 
     /** generateContent ಬೆಂಬಲಿಸುವ ಮಾಡೆಲ್‌ಗಳ ಪಟ್ಟಿ */
